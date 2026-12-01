@@ -108,20 +108,22 @@ if (!inCi(env) && !(await decidedBySideby(env))) {
         url: target.url,
         env,
         allow: config.allow,
+        allowIp: config.allowIp,
         dir: guardCacheDir(env),
         moment: 'prompt',
         userAgent: 'my-guard',
       })
-      if (v.status !== 'ok') block(blockMessage(v, config.allow, { at: 'prompt', zh: false, product: 'network-guard' }))
+      if (v.status !== 'ok') block(blockMessage(v, config.allow, { at: 'prompt', zh: false, product: 'network-guard', allowIp: config.allowIp }))
     }
   }
 }
 // 其余情况：检查关着，或会话用 API key、别的接口
 ```
 
-- 检查：`verdict` 直连或经 `http://` 代理（自建 `CONNECT` 隧道）请求 `<厂商>/cdn-cgi/trace`，只保留 `loc` 和地址的 SHA-256；每个 URL 加代理设置缓存 60 秒，网卡变化即作废（工具调用在 `STALE_MS` 即 5 分钟内沿用通过的结果，同时由 `background` 刷新）；`userAgent` 透传给请求；会话内判断不出时在 30 秒内按 1、2、4、8 秒重试，仍不行才返回 `unknown`。底层件：`fetchTrace`、`refresh`、`readEntry`、`plan`、`judge`、`cacheKey`、`netPrint`、`parseTrace`、`TIMEOUT_MS`、`RETRY_DELAYS_MS`、`RETRY_BUDGET_MS`、`FRESH_MS`、`STALE_MS`、`PROXY_VARS`、`inCi`。
-- 文案：`blockMessage(verdict, allow, { at, zh, proxy?, product?, ref?, settings? })` 生成中文或英文拦截提示；`product` 取 `'sideby'`（默认）或 `'network-guard'`。`prefersChinese(env)` 和 `countryLabel` 负责选语言和地区名。
-- 共享配置：`guardConfigPath(env)` 为 `$XDG_CONFIG_HOME/network-guard/config.json`（默认 `~/.config/...`），`guardCacheDir(env)` 为 `$XDG_CACHE_HOME/network-guard`。`readGuardConfig(file)` 返回 `{ state: 'off', allow }`（文件不存在、`guard` 不是 `true` 或没有合法两位代码）、`{ state: 'on', allow }`、`{ state: 'newer', version }` 或 `{ state: 'unreadable', reason }`。`writeGuardConfig(file, { guard, allow }, { expect? })` 原子写入 `version: 1`（新文件 600、新建目录 700，已有文件保留原权限），是链接时写到链接目标，保留它不认识的键；列表为空时拒绝开启，更新的格式拒绝覆盖。先用 `readGuardConfigWithDigest(file)` 读，再把 `digest` 作为 `expect` 传入：中间文件被改过时返回 `'conflict'`、不写，调用方应重读，而不是覆盖别人的改动。
+- 检查：`verdict` 直连或经 `http://` 代理（自建 `CONNECT` 隧道）请求 `<厂商>/cdn-cgi/trace`，只保留 `loc` 和地址的 SHA-256；每个 URL 加代理设置缓存 60 秒，网卡变化即作废（工具调用在 `STALE_MS` 即 5 分钟内沿用通过的结果，同时由 `background` 刷新）；`userAgent` 透传给请求；会话内判断不出时在 30 秒内按 1、2、4、8 秒重试，仍不行才返回 `unknown`。底层件：`fetchTrace`、`refresh`、`readEntry`、`plan`、`judge`、`cacheKey`、`netPrint`、`parseTrace`、`normalizeIp`、`ipHashOf`、`blockedByIp`、`TIMEOUT_MS`、`RETRY_DELAYS_MS`、`RETRY_BUDGET_MS`、`FRESH_MS`、`STALE_MS`、`PROXY_VARS`、`inCi`。
+- 允许的 IP：`allowIp` 不为空时，`verdict` 和 `judge` 要国家通过、且地址的哈希等于列表里某个地址才放行（IPv6 先用 `normalizeIp` 统一写法再比）；列了地址但这次结果没有地址时为 `unknown`，地址不同为 `blocked`，不重试。`blockedByIp` 区分这种拦截和国家拦截。
+- 文案：`blockMessage(verdict, allow, { at, zh, proxy?, product?, ref?, settings?, allowIp? })` 生成中文或英文拦截提示；`product` 取 `'sideby'`（默认）或 `'network-guard'`。传了 `allowIp` 时，因地址被拦会说明是 IP 的问题，但不显示任何地址。`prefersChinese(env)` 和 `countryLabel` 负责选语言和地区名。
+- 共享配置：`guardConfigPath(env)` 为 `$XDG_CONFIG_HOME/network-guard/config.json`（默认 `~/.config/...`），`guardCacheDir(env)` 为 `$XDG_CACHE_HOME/network-guard`。`readGuardConfig(file)` 返回 `{ state: 'off', allow, allowIp }`（文件不存在、`guard` 不是 `true` 或没有合法两位代码）、`{ state: 'on', allow, allowIp }`、`{ state: 'newer', version }` 或 `{ state: 'unreadable', reason }`。`allowIp` 是文件里可选的允许出口地址列表（为空表示不限）；检查开着时，它不是 IP 地址列表就读成 `unreadable`。`writeGuardConfig(file, { guard, allow, allowIp? }, { expect? })` 原子写入 `version: 1`（新文件 600、新建目录 700，已有文件保留原权限），是链接时写到链接目标，保留它不认识的键；列表为空时拒绝开启，不是 IP 的地址拒绝写入，更新的格式拒绝覆盖。不传 `allowIp` 时保留文件里的列表，传空列表则删掉它。先用 `readGuardConfigWithDigest(file)` 读，再把 `digest` 作为 `expect` 传入：中间文件被改过时返回 `'conflict'`、不写，调用方应重读，而不是覆盖别人的改动。
 - 会话：`traceTargetFromEnv('claude' | 'codex', env)` 对订阅登录返回 `{ url }`；`ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` 指向别处或设了 API key 时返回 `{ skip: 'third-party' | 'api-key' }`。它只读环境变量。sideby 每次 Launch 把 `DECIDED_BY_ENV`（`NETWORK_GUARD_DECIDED_BY`）设为 `sideby:<pid>`（`decidedByMark`）。子进程会继承它，所以只用 `decidedBySideby(env)` 判断：hook 往上最近的宿主（`claude`、`codex`，或运行它们的 Node、Bun，最多 6 层，`ps` 读取，总共不超过 500 ms）就是这个 pid 或它的子进程时才为真（这个宿主的父进程是同一家族的宿主时，例如 npm 版 `codex` 用来启动原生程序的 node 启动器，改看这个启动器）；读不到进程树时为假，由检查方自己检查。
 - 文件：`writeFileAtomic(path, data, mode?)` 经临时文件写入，拒绝穿过符号链接写。
 

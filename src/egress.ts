@@ -8,6 +8,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { lstat, mkdir, open, readFile, realpath, rename, rm } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
+import { isIP } from 'node:net'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -183,6 +184,35 @@ export const GUARD_CONFIG_VERSION = 1
 
 const COUNTRY = /^[A-Z]{2}$/
 
+/**
+ * An address in one spelling: IPv4 as written, IPv6 in the WHATWG URL form (lowercase, compressed), so `2001:DB8::1`
+ * and `2001:db8:0::1` match, and an IPv4-mapped IPv6 address (`::ffff:192.0.2.1`) as its IPv4 address. Undefined for
+ * anything that is not an IP address.
+ */
+export function normalizeIp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const v = value.trim()
+  const kind = isIP(v)
+  if (kind === 4) return v
+  if (kind !== 6) return undefined
+  let six: string
+  try {
+    six = new URL(`http://[${v}]/`).hostname.slice(1, -1)
+  } catch {
+    return undefined
+  }
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(six)
+  if (!mapped) return six
+  const [hi, lo] = [Number.parseInt(mapped[1] as string, 16), Number.parseInt(mapped[2] as string, 16)]
+  return [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.')
+}
+
+/** The SHA-256 the cache keeps for an address (of its normalized spelling). */
+export const ipHashOf = (ip: string): string =>
+  createHash('sha256')
+    .update(normalizeIp(ip) ?? ip)
+    .digest('hex')
+
 /** `$XDG_DIR/network-guard` with the XDG fallback; a relative XDG value is ignored, as the spec says. */
 function xdgPath(env: Env, variable: 'XDG_CONFIG_HOME' | 'XDG_CACHE_HOME', fallback: string): string {
   const base = env[variable]
@@ -200,13 +230,14 @@ export const guardCacheDir = (env: Env = process.env): string => xdgPath(env, 'X
  * The shared config as the file says now. `off`: no file, the switch is not `true`, or no valid country (its `allow`
  * keeps the valid codes so a settings page can show them). `newer`: a format this package does not know; the caller
  * treats it as "cannot tell". `unreadable`: the file exists but cannot be read or is not a JSON object; `reason` is
- * plain words and never quotes the file.
+ * plain words and never quotes the file. `allowIp`: the exit addresses allowed besides the country (empty: any); when
+ * the check is on, a value that is not a list of IP addresses makes the file `unreadable`, so a typo never opens it.
  */
 export type GuardConfig =
-  | { state: 'off'; allow: string[] }
-  | { state: 'on'; allow: string[] }
+  | { state: 'off'; allow: string[]; allowIp: string[] }
+  | { state: 'on'; allow: string[]; allowIp: string[] }
   | { state: 'newer'; version: number }
-  | { state: 'unreadable'; reason: string }
+  | { state: 'unreadable'; reason: string; allow?: string[]; allowIp?: string[] }
 
 /** The shared config and a digest of the bytes it was read from (null: no file), for `writeGuardConfig`'s `expect`. */
 export interface GuardConfigRead {
@@ -238,7 +269,7 @@ function parseGuardConfig(text: string): { config: GuardConfig; object?: Record<
   }
   if (!config || typeof config !== 'object' || Array.isArray(config))
     return { config: { state: 'unreadable', reason: 'the file is not a JSON object' } }
-  const c = config as { version?: unknown; guard?: unknown; allow?: unknown }
+  const c = config as { version?: unknown; guard?: unknown; allow?: unknown; allowIp?: unknown }
   if (c.version !== undefined) {
     if (typeof c.version !== 'number' || !Number.isInteger(c.version) || c.version < 1)
       return { config: { state: 'unreadable', reason: 'the version is not a whole number' } }
@@ -248,7 +279,18 @@ function parseGuardConfig(text: string): { config: GuardConfig; object?: Record<
     ? c.allow.filter((x): x is string => typeof x === 'string' && COUNTRY.test(x))
     : []
   const state = c.guard === true && allow.length > 0 ? 'on' : 'off'
-  return { config: { state, allow }, object: config as Record<string, unknown> }
+  const rawIp = c.allowIp === undefined ? [] : Array.isArray(c.allowIp) ? c.allowIp : null
+  const valid = (rawIp ?? []).map(normalizeIp).filter((x): x is string => x !== undefined)
+  const allowIp = [...new Set(valid)]
+  const object = config as Record<string, unknown>
+  // Checked against the switch itself, not `state`: a list that is meant to be on must never read as no list. The
+  // file is still returned (with what is valid), so a writer that sets `allowIp` can repair it without losing keys.
+  if (c.guard === true && (rawIp === null || valid.length !== rawIp.length))
+    return {
+      config: { state: 'unreadable', reason: 'allowIp is not a list of IP addresses', allow, allowIp },
+      object,
+    }
+  return { config: { state, allow, allowIp }, object }
 }
 
 /** `readGuardConfig` with the digest of the bytes it read, so a later write can tell the file did not change. */
@@ -264,7 +306,7 @@ export async function readGuardConfigWithDigest(file: string): Promise<GuardConf
       digest: null,
     }
   }
-  if (bytes === null) return { config: { state: 'off', allow: [] }, digest: null }
+  if (bytes === null) return { config: { state: 'off', allow: [], allowIp: [] }, digest: null }
   return { config: parseGuardConfig(bytes.toString('utf8')).config, digest: digestOf(bytes) }
 }
 
@@ -273,7 +315,7 @@ export async function readGuardConfig(file: string): Promise<GuardConfig> {
 }
 
 /**
- * Writes `guard` and `allow` to the shared config atomically, with the current `version`. A link (a dotfiles manager's)
+ * Writes `guard`, `allow` and (when given) `allowIp` to the shared config atomically, with the current `version`. A link (a dotfiles manager's)
  * is followed and its target written; other keys of the file are kept; a new file is 600 in a new 700 directory, an
  * existing one keeps its mode. With `expect` (a `readGuardConfigWithDigest` digest, null for "no file") it writes only
  * while the file is still those bytes, checked again right before the rename, and otherwise returns `conflict` and
@@ -282,11 +324,13 @@ export async function readGuardConfig(file: string): Promise<GuardConfig> {
  */
 export async function writeGuardConfig(
   file: string,
-  config: { guard: boolean; allow: readonly string[] },
+  config: { guard: boolean; allow: readonly string[]; allowIp?: readonly string[] },
   opts: { expect?: string | null } = {},
 ): Promise<'written' | 'conflict'> {
   const bad = config.allow.find((x) => typeof x !== 'string' || !COUNTRY.test(x))
   if (bad !== undefined) throw new Error(`not a two-letter country code: ${JSON.stringify(bad)}`)
+  const badIp = config.allowIp?.find((x) => normalizeIp(x) === undefined)
+  if (badIp !== undefined) throw new Error(`not an IP address: ${JSON.stringify(badIp)}`)
   if (config.guard && config.allow.length === 0)
     throw new Error('Network Guard cannot be turned on with no allowed country')
   const target = (await lstat(file).catch(() => null))?.isSymbolicLink()
@@ -298,11 +342,17 @@ export async function writeGuardConfig(
   const now = bytes === null ? undefined : parseGuardConfig(bytes.toString('utf8'))
   if (now?.config.state === 'newer')
     throw new Error(`refusing to overwrite a newer config (version ${now.config.version}): ${file}`)
-  const body = {
+  const body: Record<string, unknown> = {
     ...now?.object,
     version: GUARD_CONFIG_VERSION,
     guard: config.guard,
     allow: [...config.allow],
+  }
+  // undefined keeps the file's list; an empty list removes the key.
+  if (config.allowIp) {
+    const ips = [...new Set(config.allowIp.map((x) => normalizeIp(x) as string))]
+    if (ips.length) body.allowIp = ips
+    else delete body.allowIp
   }
   const mode = bytes === null ? 0o600 : (await lstat(target)).mode & 0o777
   await mkdir(dirname(target), { recursive: true, mode: 0o700 })
@@ -376,7 +426,7 @@ export interface EgressEntry {
   checkedAt: string
   /** Country code from `loc=`, absent when the check could not tell. */
   loc?: string
-  /** SHA-256 of the address; the address itself is never kept. */
+  /** SHA-256 of the address (`ipHashOf`); the address itself is never kept. */
   ipHash?: string
   /** When a check last saw another address than the one before. */
   ipChangedAt?: string
@@ -550,10 +600,29 @@ export async function readEntry(dir: string, key: string): Promise<EgressEntry |
   }
 }
 
-/** Whether `loc` passes `allow`; without a country the check could not tell. */
-export function judge(entry: EgressEntry, allow: readonly string[]): EgressStatus {
+/**
+ * Whether `loc` passes `allow` and, when `allowIp` is not empty, the address is one of them; without a country, or
+ * without an address while addresses are listed, the check could not tell.
+ */
+export function judge(
+  entry: EgressEntry,
+  allow: readonly string[],
+  allowIp: readonly string[] = [],
+): EgressStatus {
   if (!entry.loc) return 'unknown'
-  return allow.includes(entry.loc) ? 'ok' : 'blocked'
+  if (!allow.includes(entry.loc)) return 'blocked'
+  if (!allowIp.length) return 'ok'
+  if (!entry.ipHash) return 'unknown'
+  return allowIp.some((ip) => ipHashOf(ip) === entry.ipHash) ? 'ok' : 'blocked'
+}
+
+/** True when the country passes but the address is not in `allowIp`: the block is about the address. */
+export function blockedByIp(
+  entry: EgressEntry,
+  allow: readonly string[],
+  allowIp: readonly string[] = [],
+): boolean {
+  return Boolean(entry.loc && allow.includes(entry.loc)) && judge(entry, allow, allowIp) === 'blocked'
 }
 
 /**
@@ -566,8 +635,9 @@ export function plan(
   moment: CheckMoment,
   now: number,
   print: string,
+  allowIp: readonly string[] = [],
 ): 'use' | 'refresh' | 'check' {
-  if (!entry || entry.netPrint !== print || judge(entry, allow) !== 'ok') return 'check'
+  if (!entry || entry.netPrint !== print || judge(entry, allow, allowIp) !== 'ok') return 'check'
   const age = now - Date.parse(entry.checkedAt)
   if (!(age >= 0)) return 'check'
   if (age <= FRESH_MS) return 'use'
@@ -594,14 +664,15 @@ export async function refresh(opts: {
   try {
     const t = parseTrace(await (opts.fetcher ?? fetchTrace)(opts.url, opts.env, TIMEOUT_MS, opts.userAgent))
     const at = (opts.now?.() ?? new Date()).toISOString()
-    const ipHash = t.ip ? sha(t.ip) : undefined
+    const ipHash = t.ip ? ipHashOf(t.ip) : undefined
     ipChanged = Boolean(ipHash && before?.ipHash && before.ipHash !== ipHash)
     const changedAt = ipChanged ? at : before?.ipChangedAt
     entry = {
       url: opts.url,
       checkedAt: at,
       ...(t.loc ? { loc: t.loc } : { error: 'the answer named no country' }),
-      ...(ipHash ? { ipHash } : before?.ipHash ? { ipHash: before.ipHash } : {}),
+      // Only this answer's address: an answer without one must not pass an address check on an older one.
+      ...(ipHash ? { ipHash } : {}),
       ...(changedAt ? { ipChangedAt: changedAt } : {}),
       netPrint: print,
     }
@@ -634,6 +705,8 @@ export async function verdict(opts: {
   url: string
   env: Env
   allow: readonly string[]
+  /** Exit addresses allowed besides the country; empty or absent: any. */
+  allowIp?: readonly string[]
   dir: string
   moment: CheckMoment
   now?: () => Date
@@ -650,16 +723,17 @@ export async function verdict(opts: {
   const print = opts.print ?? netPrint()
   const clock = () => (opts.now?.() ?? new Date()).getTime()
   const now = clock()
-  const what = plan(cached, opts.allow, opts.moment, now, print)
+  const allowIp = opts.allowIp ?? []
+  const what = plan(cached, opts.allow, opts.moment, now, print, allowIp)
   if (cached && (what === 'use' || (what === 'refresh' && opts.background))) {
     if (what === 'refresh') opts.background?.()
-    return { status: judge(cached, opts.allow), entry: cached, fresh: false, ipChanged: false }
+    return { status: judge(cached, opts.allow, allowIp), entry: cached, fresh: false, ipChanged: false }
   }
   let { entry, ipChanged } = await refresh({ ...opts, print })
   let attempts = 1
   if (opts.moment !== 'launch') {
     for (const wait of RETRY_DELAYS_MS) {
-      if (judge(entry, opts.allow) !== 'unknown') break
+      if (judge(entry, opts.allow, allowIp) !== 'unknown') break
       if (clock() - now + wait + TIMEOUT_MS > RETRY_BUDGET_MS) break
       await (opts.sleep ?? delay)(wait)
       const again = await refresh({ ...opts, print })
@@ -669,7 +743,7 @@ export async function verdict(opts: {
     }
   }
   return {
-    status: judge(entry, opts.allow),
+    status: judge(entry, opts.allow, allowIp),
     entry,
     fresh: true,
     ipChanged,
@@ -744,9 +818,22 @@ export function blockMessage(
     proxy?: string
     product?: GuardProduct
     settings?: string
+    /** The config's `allowIp`, so a block about the address says so (the addresses themselves are never shown). */
+    allowIp?: readonly string[]
   },
 ): string {
   const sideby = (opts.product ?? 'sideby') === 'sideby'
+  const byIp = v.status === 'blocked' && blockedByIp(v.entry, allow, opts.allowIp)
+  const lockZh = !byIp
+    ? ''
+    : sideby
+      ? '要允许现在这个 IP：运行 `sideby network ip lock`。'
+      : '要允许现在这个 IP：在 Network Guard 配置页点「加入当前 IP」。'
+  const lockEn = !byIp
+    ? ''
+    : sideby
+      ? ' To allow the current address, run `sideby network ip lock`.'
+      : ' To allow the current address, choose "Add current IP" on the Network Guard settings page.'
   const settings = opts.settings ? ` (\`${opts.settings}\`)` : ''
   const settingsZh = opts.settings ? `（\`${opts.settings}\`）` : ''
   const ref = opts.ref || '<account>'
@@ -765,7 +852,9 @@ export function blockMessage(
     const what =
       v.status === 'unknown'
         ? `已拦截：${tried}没能确认网络出口（${reasonZh(reason)}），可能是代理没开或断网。`
-        : `已拦截：现在的网络出口在${countryLabel(v.entry.loc ?? '?', true)}，不在允许的地区（${allowed}）里。`
+        : byIp
+          ? `已拦截：现在的出口 IP 不在允许的 IP 里（出口国家是${countryLabel(v.entry.loc ?? '?', true)}），代理可能换了节点，或节点换了 IP。`
+          : `已拦截：现在的网络出口在${countryLabel(v.entry.loc ?? '?', true)}，不在允许的地区（${allowed}）里。`
     const next =
       opts.at === 'launch'
         ? '检查代理是否开着、节点是否正确，然后再启动。'
@@ -778,13 +867,15 @@ export function blockMessage(
       : opts.at === 'launch'
         ? `临时跳过：\`${skip}\`。`
         : `不想检查了：运行 \`sideby network off --yes\`，正在运行的会话也会马上放行；只跳过一次就新开会话：\`${skip}\`。`
-    return `${what}${routeZh}${next}${protocolNextZh}${restartZh}${skipZh}`
+    return `${what}${routeZh}${next}${protocolNextZh}${restartZh}${lockZh}${skipZh}`
   }
   const tried = tries > 1 ? ` after ${tries} tries in about ${secs} s` : ''
   const what =
     v.status === 'unknown'
       ? `Blocked: ${sideby ? 'sideby' : 'Network Guard'} could not tell this network's exit${tried} (${reason}); the proxy may be off or the network down.`
-      : `Blocked: this network exits in ${v.entry.loc}, which is not an allowed country (${allowed}).`
+      : byIp
+        ? `Blocked: this network exits from an address that is not in the allowed list (country ${v.entry.loc}); the proxy may have switched nodes, or the node changed its address.`
+        : `Blocked: this network exits in ${v.entry.loc}, which is not an allowed country (${allowed}).`
   const next =
     opts.at === 'launch'
       ? 'Check that the proxy is on and the node is right, then start again.'
@@ -807,5 +898,5 @@ export function blockMessage(
     : opts.at === 'launch'
       ? `To skip once: \`${skip}\`.`
       : `To stop checking, run \`sideby network off --yes\`; sessions already running follow it at once. To skip once, start a new session: \`${skip}\`.`
-  return `${what} ${routeEn} ${next}${protocolNextEn}${restartEn} ${skipEn}`
+  return `${what} ${routeEn} ${next}${protocolNextEn}${restartEn}${lockEn} ${skipEn}`
 }

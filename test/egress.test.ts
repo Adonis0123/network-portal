@@ -21,6 +21,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
+  blockedByIp,
   blockMessage,
   cacheKey,
   DECIDED_BY_ENV,
@@ -31,8 +32,10 @@ import {
   fetchTrace,
   guardCacheDir,
   guardConfigPath,
+  ipHashOf,
   judge,
   netPrint,
+  normalizeIp,
   PROXY_VARS,
   parseTrace,
   plan,
@@ -129,6 +132,155 @@ describe('parseTrace and judge', () => {
     assert.equal(judge(entry({ loc: 'HK' }), ['US', 'JP']), 'blocked')
     const { loc: _, ...none } = entry()
     assert.equal(judge(none, ['US']), 'unknown')
+  })
+})
+
+describe('allowIp', () => {
+  it('spells an address one way and rejects anything else', () => {
+    assert.equal(normalizeIp(' 203.0.113.7 '), '203.0.113.7')
+    assert.equal(normalizeIp('2001:DB8:0:0::1'), '2001:db8::1')
+    assert.equal(ipHashOf('2001:db8::1'), ipHashOf('2001:DB8:0::1'))
+    for (const bad of ['203.0.113', 'example.com', '', 7, null]) assert.equal(normalizeIp(bad), undefined)
+  })
+  it('passes only a listed address once the country passes, and cannot tell without one', () => {
+    const e = entry({ ipHash: ipHashOf('203.0.113.7') })
+    assert.equal(judge(e, ['US'], ['198.51.100.1', '203.0.113.7']), 'ok')
+    assert.equal(judge(e, ['US'], ['198.51.100.1']), 'blocked')
+    assert.equal(blockedByIp(e, ['US'], ['198.51.100.1']), true)
+    assert.equal(judge(entry({ loc: 'HK', ipHash: e.ipHash }), ['US'], ['203.0.113.7']), 'blocked')
+    assert.equal(blockedByIp(entry({ loc: 'HK', ipHash: e.ipHash }), ['US'], ['203.0.113.7']), false)
+    assert.equal(judge(entry(), ['US'], ['203.0.113.7']), 'unknown')
+    assert.equal(judge(entry(), ['US'], []), 'ok')
+  })
+  it('rechecks a cached pass against a new list and does not retry a listed-address miss', async () => {
+    await withTempDir(async (dir) => {
+      const base = { url: URL_A, env: {}, allow: ['SG'], dir, print: 'p1', moment: 'prompt' as const }
+      assert.equal((await verdict({ ...base, fetcher: trace('SG'), now: at(T0) })).status, 'ok')
+      let calls = 0
+      const counted = (ip: string) => async () => {
+        calls++
+        return trace('SG', ip)()
+      }
+      const v = await verdict({
+        ...base,
+        allowIp: ['198.51.100.1'],
+        fetcher: counted('203.0.113.7'),
+        now: at(T0 + 1000),
+      })
+      assert.equal(v.status, 'blocked')
+      assert.equal(v.fresh, true, 'a cached pass under another list is asked again')
+      assert.equal(calls, 1, 'a listed-address miss is not retried')
+      const moved = await verdict({
+        ...base,
+        allowIp: ['198.51.100.9'],
+        fetcher: counted('198.51.100.9'),
+        now: at(T0 + 2000),
+      })
+      assert.equal(moved.status, 'ok')
+    })
+  })
+  it('reads, writes and keeps the list in the shared config', async () => {
+    await withTempDir(async (dir) => {
+      const file = join(dir, 'config.json')
+      await writeGuardConfig(file, {
+        guard: true,
+        allow: ['SG'],
+        allowIp: ['2001:DB8::1', '203.0.113.7', '203.0.113.7'],
+      })
+      assert.deepEqual(await readGuardConfig(file), {
+        state: 'on',
+        allow: ['SG'],
+        allowIp: ['2001:db8::1', '203.0.113.7'],
+      })
+      await writeGuardConfig(file, { guard: true, allow: ['SG', 'JP'] })
+      assert.deepEqual((await readGuardConfig(file)) as { allowIp: string[] }, {
+        state: 'on',
+        allow: ['SG', 'JP'],
+        allowIp: ['2001:db8::1', '203.0.113.7'],
+      })
+      await writeGuardConfig(file, { guard: true, allow: ['SG'], allowIp: [] })
+      assert.equal('allowIp' in JSON.parse(await readFile(file, 'utf8')), false)
+      await assert.rejects(
+        writeGuardConfig(file, { guard: true, allow: ['SG'], allowIp: ['1.2.3'] }),
+        /not an IP/,
+      )
+      await writeFile(file, JSON.stringify({ version: 1, guard: true, allow: ['SG'], allowIp: ['1.2.3'] }))
+      assert.deepEqual(await readGuardConfig(file), {
+        state: 'unreadable',
+        reason: 'allowIp is not a list of IP addresses',
+        allow: ['SG'],
+        allowIp: [],
+      })
+      await writeFile(
+        file,
+        JSON.stringify({ version: 1, guard: true, allow: ['SG'], allowIp: '203.0.113.7' }),
+      )
+      assert.equal((await readGuardConfig(file)).state, 'unreadable')
+      await writeFile(
+        file,
+        JSON.stringify({ version: 1, guard: false, allow: ['SG'], allowIp: ['1.2.3', '203.0.113.7'] }),
+      )
+      assert.deepEqual(await readGuardConfig(file), { state: 'off', allow: ['SG'], allowIp: ['203.0.113.7'] })
+    })
+  })
+  it('folds an IPv4-mapped address, accepts duplicates and fails closed while the switch is on', async () => {
+    assert.equal(normalizeIp('::ffff:192.0.2.1'), '192.0.2.1')
+    assert.equal(ipHashOf('::FFFF:c000:0201'), ipHashOf('192.0.2.1'))
+    await withTempDir(async (dir) => {
+      const file = join(dir, 'config.json')
+      const put = (o: object) => writeFile(file, JSON.stringify({ version: 1, ...o }))
+      await put({
+        guard: true,
+        allow: ['SG'],
+        allowIp: ['192.0.2.1', '192.0.2.1', '2001:db8::1', '2001:DB8:0::1'],
+      })
+      assert.deepEqual(await readGuardConfig(file), {
+        state: 'on',
+        allow: ['SG'],
+        allowIp: ['192.0.2.1', '2001:db8::1'],
+      })
+      await put({ guard: true, allow: ['sg'], allowIp: ['192.0.2'] })
+      assert.equal(
+        (await readGuardConfig(file)).state,
+        'unreadable',
+        'on with no valid country still checks the list',
+      )
+      await put({ guard: true, allow: ['SG'], allowIp: ['192.0.2', '192.0.2.1'], note: 'kept' })
+      await writeGuardConfig(file, { guard: true, allow: ['SG', 'JP'] })
+      const kept = JSON.parse(await readFile(file, 'utf8'))
+      assert.deepEqual(
+        [kept.allowIp, kept.note],
+        [['192.0.2', '192.0.2.1'], 'kept'],
+        'a write without a list never drops it',
+      )
+      assert.equal((await readGuardConfig(file)).state, 'unreadable')
+      await writeGuardConfig(file, { guard: true, allow: ['SG'], allowIp: ['192.0.2.1'] })
+      assert.deepEqual(await readGuardConfig(file), { state: 'on', allow: ['SG'], allowIp: ['192.0.2.1'] })
+    })
+  })
+  it('does not pass an address check on an older address when the answer has none', async () => {
+    await withTempDir(async (dir) => {
+      const opts = { url: URL_A, env: {}, dir, print: 'p1' }
+      await refresh({ ...opts, fetcher: trace('SG'), now: at(T0) })
+      const { entry: e } = await refresh({ ...opts, fetcher: async () => 'loc=SG\n', now: at(T0 + 1000) })
+      assert.equal(e.ipHash, undefined)
+      assert.equal(judge(e, ['SG'], ['203.0.113.7']), 'unknown')
+    })
+  })
+  it('says a block is about the address without showing it', () => {
+    const v = { status: 'blocked' as const, entry: entry({ loc: 'SG', ipHash: ipHashOf('198.51.100.9') }) }
+    const opts = { at: 'prompt' as const, zh: true, allowIp: ['203.0.113.7'] }
+    const plugin = blockMessage(v, ['SG'], {
+      ...opts,
+      product: 'network-guard',
+      settings: 'http://127.0.0.1:47816/?t=x',
+    })
+    assert.match(plugin, /^已拦截：现在的出口 IP 不在允许的 IP 里（出口国家是新加坡（SG））/)
+    assert.match(plugin, /加入当前 IP/)
+    assert.doesNotMatch(plugin, /203\.0\.113\.7|198\.51\.100\.9/)
+    assert.match(blockMessage(v, ['SG'], opts), /sideby network ip lock/)
+    assert.match(blockMessage(v, ['SG'], { ...opts, zh: false }), /not in the allowed list/)
+    assert.match(blockMessage({ ...v, entry: entry({ loc: 'HK' }) }, ['SG'], opts), /网络出口在香港/)
   })
 })
 
@@ -473,15 +625,31 @@ describe('shared config', () => {
     await withTempDir(async (dir) => {
       const file = join(dir, 'config.json')
       const put = (v: unknown) => writeFile(file, typeof v === 'string' ? v : JSON.stringify(v))
-      assert.deepEqual(await readGuardConfig(file), { state: 'off', allow: [] }, 'no file is off')
+      assert.deepEqual(
+        await readGuardConfig(file),
+        { state: 'off', allow: [], allowIp: [] },
+        'no file is off',
+      )
       await put({ version: 1, guard: true, allow: ['US', 'jp', 'USA', 3, 'JP'] })
-      assert.deepEqual(await readGuardConfig(file), { state: 'on', allow: ['US', 'JP'] })
+      assert.deepEqual(await readGuardConfig(file), { state: 'on', allow: ['US', 'JP'], allowIp: [] })
       await put({ guard: true, allow: ['US'] })
-      assert.deepEqual(await readGuardConfig(file), { state: 'on', allow: ['US'] }, 'no version reads as 1')
+      assert.deepEqual(
+        await readGuardConfig(file),
+        { state: 'on', allow: ['US'], allowIp: [] },
+        'no version reads as 1',
+      )
       await put({ version: 1, guard: 'true', allow: ['US'] })
-      assert.deepEqual(await readGuardConfig(file), { state: 'off', allow: ['US'] }, 'guard must be true')
+      assert.deepEqual(
+        await readGuardConfig(file),
+        { state: 'off', allow: ['US'], allowIp: [] },
+        'guard must be true',
+      )
       await put({ version: 1, guard: true, allow: ['us', 'X'] })
-      assert.deepEqual(await readGuardConfig(file), { state: 'off', allow: [] }, 'no valid country is off')
+      assert.deepEqual(
+        await readGuardConfig(file),
+        { state: 'off', allow: [], allowIp: [] },
+        'no valid country is off',
+      )
       await put({ version: 2, guard: false, allow: [] })
       assert.deepEqual(await readGuardConfig(file), { state: 'newer', version: 2 }, 'newer wins over off')
       await put({ version: '2', guard: true, allow: ['US'] })
@@ -515,9 +683,9 @@ describe('shared config', () => {
       })
       assert.equal((await stat(file)).mode & 0o777, 0o600)
       assert.equal((await stat(join(dir, 'network-guard'))).mode & 0o777, 0o700)
-      assert.deepEqual(await readGuardConfig(file), { state: 'on', allow: ['US', 'JP'] })
+      assert.deepEqual(await readGuardConfig(file), { state: 'on', allow: ['US', 'JP'], allowIp: [] })
       await writeGuardConfig(file, { guard: false, allow: [] })
-      assert.deepEqual(await readGuardConfig(file), { state: 'off', allow: [] })
+      assert.deepEqual(await readGuardConfig(file), { state: 'off', allow: [], allowIp: [] })
       assert.deepEqual(
         (await readdir(join(dir, 'network-guard'))).filter((f) => f !== 'config.json'),
         [],
@@ -547,7 +715,7 @@ describe('shared config', () => {
     await withTempDir(async (dir) => {
       const file = join(dir, 'config.json')
       const missing = await readGuardConfigWithDigest(file)
-      assert.deepEqual(missing, { config: { state: 'off', allow: [] }, digest: null })
+      assert.deepEqual(missing, { config: { state: 'off', allow: [], allowIp: [] }, digest: null })
       await writeGuardConfig(file, { guard: false, allow: ['JP'] })
       assert.equal(await writeGuardConfig(file, { guard: true, allow: ['US'] }, { expect: null }), 'conflict')
       const read = await readGuardConfigWithDigest(file)
@@ -556,13 +724,13 @@ describe('shared config', () => {
         await writeGuardConfig(file, { guard: true, allow: ['US'] }, { expect: read.digest }),
         'conflict',
       )
-      assert.deepEqual(await readGuardConfig(file), { state: 'off', allow: ['SG'] })
+      assert.deepEqual(await readGuardConfig(file), { state: 'off', allow: ['SG'], allowIp: [] })
       const fresh = await readGuardConfigWithDigest(file)
       assert.equal(
         await writeGuardConfig(file, { guard: true, allow: ['SG'] }, { expect: fresh.digest }),
         'written',
       )
-      assert.deepEqual(await readGuardConfig(file), { state: 'on', allow: ['SG'] })
+      assert.deepEqual(await readGuardConfig(file), { state: 'on', allow: ['SG'], allowIp: [] })
     })
   })
 
