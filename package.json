@@ -26,6 +26,10 @@
       "types": "./dist/proxy.d.ts",
       "default": "./dist/proxy.js"
     },
+    "./egress": {
+      "types": "./dist/egress.d.ts",
+      "default": "./dist/egress.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
